@@ -1,17 +1,25 @@
 /*
  * store.h -- DURABILITY & RECOVERY (Component 4).   Owner: Turakulov Murodillo
  *
- * Header-only module: job table, journal, crash recovery.
+ * Header-only module: job table, journal, out/ files, crash recovery.
  * Needs journal.h (unchanged) and -pthread.
  *
- *  * TODO: cancel, out/<id> files + fetch, worker report,
- *                   worker-lost handling, scheduler helpers.
+ * COMMIT 2 (complete): adds scheduler helpers, cancel, out/<id> files + fetch,
+ *                      worker report, worker-lost handling.
+ *
+ *   store_init()                                  startup, BEFORE listen()
+ *   store_submit / store_status                   SUBMIT, STATUS
+ *   store_cancel / store_load_output              CANCEL, FETCH
+ *   store_mark_running_locked / store_requeue_locked   scheduler (inside store_lock)
+ *   store_finish                                  worker report
+ *   store_worker_lost                             worker disconnected
  *
  *   RULES:
  *     1. job->state is written ONLY by set_state_mem(); set_state() is the only
  *        caller besides journal replay.
  *     2. Write-ahead: journal_append (fsync) first, memory only if it returned 0.
- *     3. Replay never writes to the journal.
+ *     3. out/<id> is saved before DONE/KILLED is journalled.
+ *     4. Replay never writes to the journal.
  *
  *   Journal line format (matches PROTOCOL.md):
  *       SUBMIT <id> <timeout> <priority> <command...>
@@ -282,6 +290,149 @@ static inline int store_status(const char *id, char *text, size_t n)
     if (j) store_state_text(j, text, n);
     store_unlock();
     return j ? 0 : -1;
+}
+
+/* scheduler helpers (lock must be held) */
+static inline int store_mark_running_locked(Job *j, int worker_id)
+{
+    if (j->state != ST_QUEUED) return -1;
+    if (set_state(j, ST_RUNNING, 0) != 0) return -1;
+    j->worker_id = worker_id;
+    return 0;
+}
+
+static inline int store_requeue_locked(Job *j)
+{
+    if (j->state != ST_RUNNING) return -1;
+    int rc = set_state(j, ST_QUEUED, 0);
+    if (rc != 0) set_state_mem(j, ST_QUEUED, 0);   /* journal still says RUNNING; recovery requeues it anyway */
+    j->worker_id = 0;
+    return rc;
+}
+
+/*
+ * QUEUED or RUNNING -> CANCELLED (journalled first). Returns:
+ *    0  cancelled; *prev = old state, *worker_id = its worker.
+ *       If *prev == ST_RUNNING the CALLER must send KILL to that worker.
+ *    1  already finished
+ *    2  unknown id
+ *   -1  journal failure
+ */
+static inline int store_cancel(const char *id, JobState *prev, int *worker_id)
+{
+    store_lock();
+    Job *j = store_find_locked(id);
+    int rc;
+    if (!j)                          rc = 2;
+    else if (ST_IS_FINAL(j->state))  rc = 1;
+    else {
+        if (prev) *prev = j->state;
+        if (worker_id) *worker_id = j->worker_id;
+        rc = set_state(j, ST_CANCELLED, 0) == 0 ? 0 : -1;
+        if (rc == 0) j->worker_id = 0;
+    }
+    store_unlock();
+    return rc;
+}
+
+/* temp file + fsync + rename + directory fsync: out/<id> is whole or absent */
+static inline int store_save_output(const char *id, const char *data, size_t len)
+{
+    char path[96], tmp[112];
+    snprintf(path, sizeof path, STORE_OUT_DIR "/%s", id);
+    snprintf(tmp, sizeof tmp, STORE_OUT_DIR "/%s.tmp", id);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+        off += (size_t)w;
+    }
+    if (fsync(fd) != 0) { close(fd); return -1; }
+    close(fd);
+    if (rename(tmp, path) != 0) return -1;
+    int dfd = open(STORE_OUT_DIR, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+    return 0;
+}
+
+/*
+ * FETCH: 0 = ok, malloc'd *buf (caller frees, *len may be 0); -2 = not finished;
+ * -1 = unknown id. Caller sends "DATA <len>\n" + the bytes.
+ */
+static inline int store_load_output(const char *id, char **buf, size_t *len)
+{
+    store_lock();
+    Job *j = store_find_locked(id);
+    int fin = j && ST_IS_FINAL(j->state);
+    store_unlock();
+    if (!j)   return -1;
+    if (!fin) return -2;
+
+    char path[96];
+    snprintf(path, sizeof path, STORE_OUT_DIR "/%s", id);
+    *buf = NULL;
+    *len = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat sb;
+        if (fstat(fd, &sb) == 0 && sb.st_size > 0) {
+            *buf = malloc((size_t)sb.st_size);
+            size_t got = 0;
+            while (*buf && got < (size_t)sb.st_size) {
+                ssize_t r = read(fd, *buf + got, (size_t)sb.st_size - got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            *len = got;
+        }
+        close(fd);
+    }
+    if (!*buf) *buf = malloc(1);
+    return 0;
+}
+
+/*
+ * Worker report: out/<id> saved FIRST, then the final state journalled.
+ * state must be final (DONE / KILLED_* / CANCELLED). Returns 0 updated,
+ * 1 ignored (job no longer RUNNING, e.g. cancelled; output still kept),
+ * -1 unknown id, -2 disk/journal failure.
+ */
+static inline int store_finish(const char *id, JobState state, int val, const char *out, size_t len)
+{
+    store_lock();
+    Job *j = store_find_locked(id);
+    store_unlock();
+    if (!j) return -1;
+
+    if (store_save_output(id, out, len) != 0) return -2;
+
+    store_lock();
+    int rc;
+    if (j->state != ST_RUNNING) rc = 1;
+    else {
+        rc = set_state(j, state, val) == 0 ? 0 : -2;
+        if (rc == 0) j->worker_id = 0;
+    }
+    store_unlock();
+    return rc;
+}
+
+/* worker vanished: every job RUNNING on it -> KILLED SIGNAL 9. Returns how many. */
+static inline int store_worker_lost(int worker_id)
+{
+    int n = 0;
+    store_lock();
+    for (long k = 1; k < store_next; k++) {
+        Job *j = store_jobs[k];
+        if (j && j->state == ST_RUNNING && j->worker_id == worker_id) {
+            if (set_state(j, ST_KILLED_SIGNAL, 9) == 0) n++;
+            j->worker_id = 0;
+        }
+    }
+    store_unlock();
+    return n;
 }
 
 #endif /* STORE_H */

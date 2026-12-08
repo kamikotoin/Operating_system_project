@@ -14,3 +14,5 @@ client: src/client.c
 
 clean:
 	rm -f server worker client
+test_store: tests/test_store.c src/store.h src/journal.h
+	$(CC) $(CFLAGS) -Isrc -o test_store tests/test_store.c
