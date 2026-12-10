@@ -37,6 +37,19 @@ struct worker {
 
 static volatile sig_atomic_t stopping;
 
+/* A service may start with stdout closed. Reserve 0, 1 and 2 before socket()
+   or pipe() can take those numbers and receive a log line or an unintended dup2. */
+static int prepare_stdio(void)
+{
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0) continue;
+        if (errno != EBADF ||
+            open("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 static void on_term(int sig)
 {
     (void)sig;
@@ -281,11 +294,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: worker <server-host> <server-port> [K]\n");
         return 1;
     }
+    if (prepare_stdio() < 0) { perror("worker: standard streams"); return 1; }
     struct sigaction action = {.sa_handler = on_term};
     sigemptyset(&action.sa_mask);
-    sigaction(SIGTERM, &action, NULL);
-    sigaction(SIGINT, &action, NULL);
-    signal(SIGPIPE, SIG_IGN);
+    if (sigaction(SIGTERM, &action, NULL) < 0 || sigaction(SIGINT, &action, NULL) < 0 ||
+        signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGCHLD, SIG_DFL) == SIG_ERR) {
+        perror("worker: signal setup");
+        return 1;
+    }
 #ifdef __linux__
     /* Reap grandchildren orphaned when their shell and its group are killed. */
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0) {
