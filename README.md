@@ -29,3 +29,17 @@ Operating\_system\_project
 
 | Testing and load |U2410228 Shomuratov Temur |
 
+## Running the worker
+
+Build the worker with `make worker`. Start it with the server's hostname or IP,
+its TCP port and an optional number of parallel jobs (default 1).
+
+```sh
+./worker 192.168.1.23 5000 2
+```
+
+Run `make check-worker` to test it against a loopback scheduler. The test
+exercises shell exit codes, signals, binary output, timeouts, cancellation and
+shutdown. On Linux it also checks child processes and open descriptors after
+100 jobs. The server integration contract is in [PROTOCOL.md](PROTOCOL.md).
+
