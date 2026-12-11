@@ -2,5 +2,6 @@ server
 worker
 client
 test_store
+test_worker
 jobs.log
 out/

@@ -39,9 +39,9 @@ of `SUBMIT`, so it may contain spaces; it must not contain `\n`. The client limi
 `0` ok - `1` already finished / not finished - `2` unknown id - `3` cannot connect
 (`client: cannot connect to <host>:<port>` on stderr) - `4` usage error or broken connection.
 
-## Server <-> worker (draft, owner of scheduler/worker to confirm)
+## Server <-> worker
 
-Worker connects to the server (TCP). Same framing, one line per message:
+The worker opens one persistent TCP connection. Command and report headers end in `\n`.
 
 | Message | From | Fields |
 |---|---|---|
@@ -49,6 +49,19 @@ Worker connects to the server (TCP). Same framing, one line per message:
 | `RUN <id> <timeout> <command...>` | server | start a job |
 | `KILL <id>` | server | cancel a running job |
 | `REPORT <id> <state> <outlen>` + `<outlen>` bytes | worker | `<state>` as in STATE: `DONE 0`, `KILLED TIMEOUT`, `CANCELLED`, `KILLED SIGNAL 9`; then the output bytes |
+
+The scheduler starts with K free slots. Each RUN reserves one slot until the
+server reads its entire REPORT. A KILL has no separate acknowledgement. If the
+job has already finished, its existing REPORT suffices. A duplicate live ID,
+a malformed command or a RUN with no free slot ends the worker session.
+
+The REPORT body contains the first 65,536 bytes of combined stdout and stderr
+in pipe order. Its length can be zero. The next header starts immediately after
+the last byte. The worker drains excess output while the command runs.
+
+On SIGTERM the worker kills its running process groups and attempts to send
+their final reports before exiting. On connection loss it kills and reaps its
+jobs locally. Start the worker again after the server is available.
 
 ## Journal line format (Part 2)
 
