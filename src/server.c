@@ -16,9 +16,6 @@
  *   - this file: the network, the worker table, and dispatch(), the one
  *     place where a waiting job meets a free worker slot.
  *
- * Day 2: no SIGTERM handler yet (that is Day 3), so SIGTERM still
- * simply ends the process.
- *
  * Locking. One mutex, `lock`, protects the worker table and the scheduler
  * queue together, so "pick the next job" and "take a slot" happen as one
  * step. Every message to a worker is sent with `lock` held, so a worker
@@ -71,6 +68,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  job_left_running = PTHREAD_COND_INITIALIZER;
 
 static int      listen_fd = -1;
+static sigset_t term_set;
 
 /* ------------------------------------------------------------------ log */
 
@@ -579,6 +577,18 @@ static void *connection(void *arg)
     return NULL;
 }
 
+/* SIGTERM is blocked in every thread; this one waits for it. */
+static void *sigterm_waiter(void *arg)
+{
+    (void)arg;
+    int sig;
+    sigwait(&term_set, &sig);
+    say("SIGTERM, shutting down");
+    shutdown(listen_fd, SHUT_RDWR);  /* wakes the accept() in main */
+    close(listen_fd);                /* the port is free for a new server */
+    exit(0);                         /* the journal is already on disk */
+}
+
 /* Part 2: rebuild the table from jobs.log, then open it for new lines,
  * then hand the waiting jobs to the scheduler. Returns the number queued. */
 static size_t recover(void)
@@ -623,12 +633,19 @@ int main(int argc, char **argv)
 
     size_t waiting = recover();
 
+    /* Block SIGTERM before any thread exists: every thread inherits it. */
+    sigemptyset(&term_set);
+    sigaddset(&term_set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &term_set, NULL);
+
     listen_fd = server_listen((int)port);   /* SO_REUSEADDR: restart at once */
     say("listening on port %ld", port);
     say("policy: %s; %zu job(s) waiting from %s",
         sched_policy_name(), waiting, JOURNAL_PATH);
 
     pthread_t t;
+    pthread_create(&t, NULL, sigterm_waiter, NULL);
+
     pthread_attr_t detached;
     pthread_attr_init(&detached);
     pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
@@ -638,8 +655,7 @@ int main(int argc, char **argv)
         if (fd == -1) {
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;
-            perror("server: accept");
-            continue;
+            pause();                     /* shutting down: exit() is coming */
         }
         if (pthread_create(&t, &detached, connection, (void *)(intptr_t)fd) != 0)
             close(fd);
