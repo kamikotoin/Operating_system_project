@@ -1,0 +1,19 @@
+Team 12 | Testing and load | 18 December 2026
+Ubuntu 24.04.2 LTS (aarch64), GCC 13.3.0, GNU Make 4.3
+Local TCP test on 127.0.0.1:5000 with one worker, K=1
+Command: bash tests/selfcheck.sh
+
+PASS  1  three executables, server on 5000, worker K=1
+PASS  2  echo hello returned the exact output
+PASS  3  DONE 3, DONE 2 and captured stderr
+PASS  4  timeout removed sleep 100
+PASS  5  running job cancelled and process removed
+PASS  6  three jobs completed with K=1, peak=1
+PASS  7  8 distinct IDs in 12 ms, all DONE 0 in 16154 ms (T12-9 T12-10 T12-11 T12-12 T12-13 T12-14 T12-15 T12-16)
+PASS  8  an idle connection did not block submission
+PASS  9  unknown ID returned UNKNOWN and exit code 2
+PASS 10  no zombie children under the worker
+PASS 11  100 echo jobs, open descriptors: server 6 -> 6, worker 4 -> 4
+PASS 12  SIGTERM, KILLED SIGNAL 9 and immediate port reuse
+PASS 13  crash recovery: T12-1, T12-2, T12-3 DONE 0, outputs preserved, new ID T12-4
+13/13 checks passed

@@ -1,10 +1,10 @@
 /*
- * sched.h - the waiting queue and the scheduling policy (Team 2).
+ * sched.h - the waiting queue and the scheduling policy (Team 12).
  *
  * The scheduler knows only job numbers and the two facts the policy needs:
  * the priority (0-9, 9 is the highest) and the time the job was submitted.
  * Everything else about a job (command, state, output) lives in the job
- * table (jobs.c).
+ * table (store.h).
  *
  * Policy: priority with aging.
  *     score = priority + seconds_waited / SCHED_AGING_STEP
@@ -35,7 +35,7 @@ enum sched_policy {
 
 /* What sched_next() chose and why, so the server can log the decision. */
 struct sched_pick {
-    int number;                       /* job number: 7 for T2-7 */
+    int number;                       /* job number: 7 for T12-7 */
     int priority;
     int waited;                       /* seconds in the queue */
     int score;                        /* priority + waited / step (FIFO: 0) */

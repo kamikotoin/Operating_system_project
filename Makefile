@@ -1,12 +1,12 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -pthread
 
-.PHONY: all clean check-worker
+.PHONY: all clean check-worker check
 
 all: server worker client
 
-server: src/server.c
-	$(CC) $(CFLAGS) -o server src/server.c
+server: src/server.c src/sched.c src/sched.h src/store.h src/journal.h src/net.h src/worker_job.h
+	$(CC) $(CFLAGS) -o server src/server.c src/sched.c
 
 worker: src/worker.c src/worker_job.c src/worker_job.h
 	$(CC) $(CFLAGS) -o worker src/worker.c src/worker_job.c
@@ -25,3 +25,6 @@ test_worker: tests/test_worker.c worker
 
 check-worker: test_worker
 	./test_worker
+
+check:
+	bash tests/selfcheck.sh
